@@ -95,6 +95,44 @@ lint: golangci-lint ## Run golangci-lint against code.
 test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" go test ./... -coverprofile cover.out
 
+##@ E2E
+
+KIND ?= kind
+KUBECTL ?= kubectl
+KIND_CLUSTER_NAME ?= capi-ipam-e2e
+CERT_MANAGER_VERSION ?= v1.17.2
+E2E_TIMEOUT ?= 5m
+SKIP_CLEANUP ?= false
+
+.PHONY: test-e2e
+test-e2e: docker-build kustomize $(RELEASE_DIR) ## Run KinD-based end-to-end tests.
+	@command -v $(KIND) >/dev/null 2>&1 || { echo "kind is required (set KIND=/path/to/kind)"; exit 1; }
+	@command -v $(KUBECTL) >/dev/null 2>&1 || { echo "kubectl is required (set KUBECTL=/path/to/kubectl)"; exit 1; }
+	@cleanup() { \
+		if [ "$(SKIP_CLEANUP)" != "true" ]; then \
+			$(KIND) delete cluster --name "$(KIND_CLUSTER_NAME)" >/dev/null 2>&1 || true; \
+		fi; \
+	}; \
+	trap cleanup EXIT; \
+	$(KIND) delete cluster --name "$(KIND_CLUSTER_NAME)" >/dev/null 2>&1 || true; \
+	$(KIND) create cluster --name "$(KIND_CLUSTER_NAME)"; \
+	$(KIND) load docker-image "$(STAGING_IMG)-$(ARCH):$(TAG)" --name "$(KIND_CLUSTER_NAME)"; \
+	$(KUBECTL) apply -f "https://github.com/cert-manager/cert-manager/releases/download/$(CERT_MANAGER_VERSION)/cert-manager.yaml"; \
+	$(KUBECTL) wait --for=condition=Available --timeout="$(E2E_TIMEOUT)" -n cert-manager deployment --all; \
+	$(KUSTOMIZE) build config/default | sed \
+		-e 's|image: .*cluster-api-ipam-in-cluster-controller:.*|image: $(STAGING_IMG)-$(ARCH):$(TAG)|' \
+		-e 's|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|' \
+		> "$(RELEASE_DIR)/e2e-manifests.yaml"; \
+	$(KUBECTL) apply -f config/crd/test; \
+	for i in 1 2 3 4 5 6 7 8 9 10; do \
+		if $(KUBECTL) apply -f "$(RELEASE_DIR)/e2e-manifests.yaml"; then break; fi; \
+		if [ "$$i" -eq 10 ]; then exit 1; fi; \
+		sleep 5; \
+	done; \
+	$(KUBECTL) wait --for=condition=Ready --timeout="$(E2E_TIMEOUT)" -n capi-ipam-in-cluster-system certificate/capi-ipam-in-cluster-serving-cert; \
+	$(KUBECTL) wait --for=condition=Available --timeout="$(E2E_TIMEOUT)" -n capi-ipam-in-cluster-system deployment/capi-ipam-in-cluster-controller-manager; \
+	go test -tags=e2e -v -count=1 -timeout "$(E2E_TIMEOUT)" ./test/e2e/...
+
 ##@ Build
 
 .PHONY: build
